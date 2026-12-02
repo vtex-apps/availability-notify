@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Removed
 
 - All functionality of the 0.x major: GraphQL API, events, e-mail sending and the subscription form. The `availability-notify` block now renders an empty `<div>` so stores still on 0.x don't break, and the HTTP routes respond `410 Gone` with a deprecation message. Migrate to `vtex.availability-notify@1.x`.
+## [0.1.4] - 2026-11-26
+
+### Changed
+
+- Scaling config for Black Friday 2026: `cpu` shared 250m (`scalingPercentage` 95), `memory` 2048, `minReplicas` 2 and `maxReplicas` 60.
+
+### Fixed
+
+- Add missing `path` attribute to `outbound-access` policies in `manifest.json`.
 
 ## [0.1.3] - 2022-01-19
 
