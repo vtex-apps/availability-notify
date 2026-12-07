@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Removed
 
 - All functionality of the 0.x major: GraphQL API, events, e-mail sending and the subscription form. The `availability-notify` block now renders an empty `<div>` so stores still on 0.x don't break, and the HTTP routes respond `410 Gone` with a deprecation message. Migrate to `vtex.availability-notify@1.x`.

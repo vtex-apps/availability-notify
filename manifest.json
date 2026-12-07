@@ -1,7 +1,7 @@
 {
   "name": "availability-notify",
   "vendor": "vtex",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "title": "Availability Notify",
   "description": "DEPRECATED: this major no longer has any functionality. Please migrate to vtex.availability-notify@1.x",
   "builders": {

@@ -34,5 +34,5 @@
     "react-dom": "^16.8.6",
     "typescript": "3.9.7"
   },
-  "version": "0.1.4"
+  "version": "0.2.0"
 }
