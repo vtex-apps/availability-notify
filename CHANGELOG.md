@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- One `ProcessNotification`/`Summary` log line per stock event with pending/distinct requests, stock, and outcomes by reason (`refused.<reason>`, `emailFailed.<status>`, `sent`), plus shipping-check and total time.
+- Shipping refusals now carry a reason (shopper not found, no record for the account, no address, address without postal code, simulation failed or unavailable). `CanShipToShopper` behaves as before.
+- Sampled warn log when the 429 concurrency throttle rejects events, and processing time in the `BroadcasterNotification` log.
+
+### Changed
+
+- Per-shopper debug logs (full shopper lookup response, full email payload, "can not be shipped to <email>") removed to cut log volume and PII. Failed email sends log status and a truncated body.
+
 ## [1.15.2] - 2026-11-24
 
 ### Changed
