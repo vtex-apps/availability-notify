@@ -410,7 +410,14 @@ namespace AvailabilityNotify.Services
 
         public async Task<bool> SendEmail(NotifyRequest notifyRequest, GetSkuContextResponse skuContext, RequestContext requestContext)
         {
+            return (await this.SendEmailWithStatus(notifyRequest, skuContext, requestContext)).Success;
+        }
+
+        /* Status is the HTTP status code, or "exception" when the call itself failed. */
+        private async Task<(bool Success, string Status)> SendEmailWithStatus(NotifyRequest notifyRequest, GetSkuContextResponse skuContext, RequestContext requestContext)
+        {
             bool success = false;
+            string status = "exception";
             string templateName = Constants.DEFAULT_TEMPLATE_NAME;
 
             EmailMessage emailMessage = new EmailMessage
@@ -448,8 +455,15 @@ namespace AvailabilityNotify.Services
             {
                 HttpResponseMessage responseMessage = await client.SendAsync(request);
                 string responseContent = await responseMessage.Content.ReadAsStringAsync();
-                _context.Vtex.Logger.Debug("SendEmail", null, $"{message}\n[{responseMessage.StatusCode}]\n{responseContent}");
+                status = ((int)responseMessage.StatusCode).ToString();
                 success = responseMessage.IsSuccessStatusCode;
+                if (!success)
+                {
+                    /* Payload omitted on purpose: it carries the shopper's data and the full SKU context. */
+                    string body = responseContent != null && responseContent.Length > 200 ? responseContent.Substring(0, 200) : responseContent;
+                    _context.Vtex.Logger.Warn("SendEmail", null, $"Mail service refused: status={status} sku={notifyRequest.SkuId} body='{body}'");
+                }
+
                 if (responseMessage.StatusCode.Equals(HttpStatusCode.NotFound))
                 {
                     _context.Vtex.Logger.Error("SendEmail", null, $"Template {templateName} not found.");
@@ -457,11 +471,11 @@ namespace AvailabilityNotify.Services
             }
             catch (Exception ex)
             {
-                _context.Vtex.Logger.Error("SendEmail", null, $"Failure sending {message}", ex);
+                _context.Vtex.Logger.Error("SendEmail", null, $"Failure sending email for sku {notifyRequest.SkuId}", ex);
                 success = false;  //jic
             }
 
-            return success;
+            return (success, status);
         }
 
         public async Task<bool> AvailabilitySubscribe(string email, string sku, string name, string locale, SellerObj sellerObj)
@@ -634,17 +648,16 @@ namespace AvailabilityNotify.Services
                 string responseContent = await response.Content.ReadAsStringAsync();
                 if (response.IsSuccessStatusCode)
                 {
-                    _context.Vtex.Logger.Debug("GetShopperByEmail", null, $"Shopper '{email}'\n[{response.StatusCode}] '{responseContent}'");
                     shopperRecord = JsonConvert.DeserializeObject<ShopperRecord[]>(responseContent);
                 }
                 else
                 {
-                    _context.Vtex.Logger.Warn("GetShopperByEmail", null, $"Could not find shopper '{email}'\n[{response.StatusCode}] '{responseContent}'");
+                    _context.Vtex.Logger.Warn("GetShopperByEmail", null, $"Shopper lookup failed [{response.StatusCode}] '{responseContent}'");
                 }
             }
             catch (Exception ex)
             {
-                _context.Vtex.Logger.Error("GetShopperByEmail", null, $"Error getting shopper '{email}'", ex);
+                _context.Vtex.Logger.Error("GetShopperByEmail", null, "Error getting shopper", ex);
             }
 
             return shopperRecord;
@@ -699,6 +712,7 @@ namespace AvailabilityNotify.Services
             bool success = false;
             if (isActive && inventoryUpdated)
             {
+                var total = System.Diagnostics.Stopwatch.StartNew();
                 MerchantSettings merchantSettings = await _availabilityRepository.GetMerchantSettings();
                 NotifyRequest[] requestsToNotify = await _availabilityRepository.ListRequestsForSkuId(skuId, requestContext);
                 if (requestsToNotify != null)
@@ -706,7 +720,11 @@ namespace AvailabilityNotify.Services
                     var distinct = requestsToNotify.GroupBy(x => x.Email).Select(x => x.First()).ToList();
                     if (distinct != null && distinct.Any())
                     {
+                        /* One summary line per run: it is what tells a re-processing loop apart from real work. */
+                        var outcomes = new SortedDictionary<string, int>();
+                        long shippingMs = 0;
                         long available = await GetTotalAvailableForSku(skuId, requestContext);
+                        string stoppedAt = "none";
                         if (available > 0)
                         {
                             GetSkuContextResponse skuContextResponse = await GetSkuContext(skuId, requestContext);
@@ -717,44 +735,55 @@ namespace AvailabilityNotify.Services
                                     bool sendMail = true;
                                     if (merchantSettings.DoShippingSim)
                                     {
-                                        sendMail = await this.CanShipToShopper(requestToNotify, requestContext);
+                                        var shipping = System.Diagnostics.Stopwatch.StartNew();
+                                        ShippingRefusalReason reason = await this.CheckShipping(requestToNotify, requestContext);
+                                        shippingMs += shipping.ElapsedMilliseconds;
+                                        sendMail = reason == ShippingRefusalReason.None;
+                                        if (!sendMail)
+                                        {
+                                            CountOutcome(outcomes, $"refused.{reason}");
+                                        }
                                     }
 
                                     if (sendMail)
                                     {
-                                        bool mailSent = await SendEmail(requestToNotify, skuContextResponse, requestContext);
-                                        if (mailSent)
+                                        var mail = await SendEmailWithStatus(requestToNotify, skuContextResponse, requestContext);
+                                        if (mail.Success)
                                         {
                                             requestToNotify.NotificationSent = "true";
                                             requestToNotify.NotificationSentAt = DateTime.Now.ToUniversalTime().ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fff'Z'");
                                             bool updatedRequest = await _availabilityRepository.SaveNotifyRequest(requestToNotify, requestContext);
                                             success = updatedRequest;
+                                            CountOutcome(outcomes, updatedRequest ? "sent" : "sent.saveFailed");
                                             if (!updatedRequest)
                                             {
                                                 _context.Vtex.Logger.Error("ProcessNotification", null, $"Mail was sent but failed to update record {JsonConvert.SerializeObject(requestToNotify)}");
                                             }
                                         }
-                                    }
-                                    else
-                                    {
-                                        _context.Vtex.Logger.Debug("ProcessNotification", null, $"SkuId '{skuId}' can not be shipped to '{requestToNotify.Email}' ");
+                                        else
+                                        {
+                                            CountOutcome(outcomes, $"emailFailed.{mail.Status}");
+                                        }
                                     }
                                 }
                             }
                             else
                             {
+                                stoppedAt = "nullSkuContext";
                                 _context.Vtex.Logger.Warn("ProcessNotification", null, $"Null SkuContext for skuId {skuId}");
                             }
                         }
                         else
                         {
-                            _context.Vtex.Logger.Debug("ProcessNotification", null, $"SkuId '{skuId}' {available} available");
+                            stoppedAt = "noStock";
                         }
+
+                        string outcomeText = outcomes.Count == 0 ? "-" : string.Join(",", outcomes.Select(o => $"{o.Key}={o.Value}"));
+                        _context.Vtex.Logger.Info(
+                            "ProcessNotification",
+                            "Summary",
+                            $"sku={skuId} pending={requestsToNotify.Length} distinct={distinct.Count} available={available} shippingSim={merchantSettings.DoShippingSim} stoppedAt={stoppedAt} outcomes={outcomeText} shippingMs={shippingMs} totalMs={total.ElapsedMilliseconds}");
                     }
-                    // else
-                    // {
-                    // _context.Vtex.Logger.Debug("ProcessNotification", null, $"No requests to be notified for {skuId}");
-                    // }
                 }
                 else
                 {
@@ -763,6 +792,12 @@ namespace AvailabilityNotify.Services
             }
 
             return success;
+        }
+
+        private static void CountOutcome(IDictionary<string, int> outcomes, string key)
+        {
+            outcomes.TryGetValue(key, out int count);
+            outcomes[key] = count + 1;
         }
 
         public async Task<List<string>> ProcessAllRequests()
@@ -886,53 +921,88 @@ namespace AvailabilityNotify.Services
 
         public async Task<bool> CanShipToShopper(NotifyRequest requestToNotify, RequestContext requestContext)
         {
-            bool sendMail = false;
+            return await this.CheckShipping(requestToNotify, requestContext) == ShippingRefusalReason.None;
+        }
+
+        /* Same decision as before, but says why it refused so callers can aggregate the reasons. */
+        public async Task<ShippingRefusalReason> CheckShipping(NotifyRequest requestToNotify, RequestContext requestContext)
+        {
             ShopperRecord[] shopperRecord = await this.GetShopperByEmail(requestToNotify.Email);
-            if (shopperRecord != null && shopperRecord.Length > 0)
+            if (shopperRecord == null)
             {
-                ShopperAddress[] shopperAddresses = await this.GetShopperAddressById(shopperRecord.Where(sr => sr.AccountName.Equals(_context.Vtex.Account)).Select(sr => sr.Id).FirstOrDefault());
-                if (shopperAddresses != null && shopperAddresses.Length > 0)
+                return ShippingRefusalReason.ShopperLookupFailed;
+            }
+
+            if (shopperRecord.Length == 0)
+            {
+                return ShippingRefusalReason.ShopperNotFound;
+            }
+
+            string shopperId = shopperRecord.Where(sr => string.Equals(sr.AccountName, _context.Vtex.Account)).Select(sr => sr.Id).FirstOrDefault();
+
+            /* Flow unchanged when there is no record for this account (the lookup still runs with a null id); only the reported reason differs. */
+            bool noAccountRecord = shopperId == null;
+            ShopperAddress[] shopperAddresses = await this.GetShopperAddressById(shopperId);
+            if (shopperAddresses == null)
+            {
+                return noAccountRecord ? ShippingRefusalReason.NoShopperRecordForAccount : ShippingRefusalReason.AddressLookupFailed;
+            }
+
+            if (shopperAddresses.Length == 0)
+            {
+                return noAccountRecord ? ShippingRefusalReason.NoShopperRecordForAccount : ShippingRefusalReason.NoAddress;
+            }
+
+            string sellerId = string.Empty;
+            if (requestToNotify.Seller != null && requestToNotify.Seller.sellerId != null)
+            {
+                sellerId = requestToNotify.Seller.sellerId;
+            }
+
+            CartSimulationRequest cartSimulationRequest = new CartSimulationRequest
+            {
+                Items = new List<CartItem>
                 {
-                    string sellerId = string.Empty;
-                    if (requestToNotify.Seller != null && requestToNotify.Seller.sellerId != null)
+                    new CartItem
                     {
-                        sellerId = requestToNotify.Seller.sellerId;
+                        Id = requestToNotify.SkuId,
+                        Quantity = 1,
+                        Seller = sellerId
                     }
+                },
+                PostalCode = string.Empty,
+                Country = string.Empty
+            };
 
-                    CartSimulationRequest cartSimulationRequest = new CartSimulationRequest
-                    {
-                        Items = new List<CartItem>
-                        {
-                            new CartItem
-                            {
-                                Id = requestToNotify.SkuId,
-                                Quantity = 1,
-                                Seller = sellerId
-                            }
-                        },
-                        PostalCode = string.Empty,
-                        Country = string.Empty
-                    };
-
-                    var addressList = shopperAddresses.Distinct();
-                    foreach (ShopperAddress shopperAddress in addressList)
-                    {
-                        cartSimulationRequest.PostalCode = shopperAddress.PostalCode;
-                        cartSimulationRequest.Country = shopperAddress.Country;
-                        CartSimulationResponse cartSimulationResponse = await this.CartSimulation(cartSimulationRequest, requestContext);
-                        if (cartSimulationResponse != null
-                            && cartSimulationResponse.Items != null
-                            && cartSimulationResponse.Items.Length > 0
-                            && cartSimulationResponse.Items[0].Availability.Equals(Constants.Availability.Available))
-                        {
-                            sendMail = true;
-                            break;
-                        }
-                    }
+            bool anyResponse = false;
+            bool anyPostalCode = false;
+            foreach (ShopperAddress shopperAddress in shopperAddresses.Distinct())
+            {
+                anyPostalCode |= !string.IsNullOrEmpty(shopperAddress.PostalCode);
+                cartSimulationRequest.PostalCode = shopperAddress.PostalCode;
+                cartSimulationRequest.Country = shopperAddress.Country;
+                CartSimulationResponse cartSimulationResponse = await this.CartSimulation(cartSimulationRequest, requestContext);
+                anyResponse |= cartSimulationResponse != null;
+                if (cartSimulationResponse != null
+                    && cartSimulationResponse.Items != null
+                    && cartSimulationResponse.Items.Length > 0
+                    && cartSimulationResponse.Items[0].Availability.Equals(Constants.Availability.Available))
+                {
+                    return ShippingRefusalReason.None;
                 }
             }
 
-            return sendMail;
+            if (noAccountRecord)
+            {
+                return ShippingRefusalReason.NoShopperRecordForAccount;
+            }
+
+            if (!anyPostalCode)
+            {
+                return ShippingRefusalReason.AddressWithoutPostalCode;
+            }
+
+            return anyResponse ? ShippingRefusalReason.SimulationUnavailable : ShippingRefusalReason.SimulationFailed;
         }
 
         public async Task<CartSimulationResponse> CartSimulation(CartSimulationRequest cartSimulationRequest, RequestContext requestContext)

@@ -13,6 +13,7 @@ namespace service.Controllers
     static class Throttle
     {
         public static int counter = 0;
+        public static int rejected = 0;
     }
 
     public class EventsController : Controller
@@ -35,9 +36,18 @@ namespace service.Controllers
             {
                 // Throttling -- event system will retry the event later
                 Interlocked.Decrement(ref Throttle.counter);
+
+                /* Sampled (1 in 50) so a saturated pod does not flood the logs. */
+                int rejectedTotal = Interlocked.Increment(ref Throttle.rejected);
+                if (rejectedTotal % 50 == 1)
+                {
+                    _context.Vtex.Logger.Warn("BroadcasterNotification", "Throttled", $"Rejected with 429, concurrency limit 10 reached. rejectedSinceStart={rejectedTotal}");
+                }
+
                 return StatusCode(429);
             }
 
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 BroadcastNotification notification = null;
@@ -88,7 +98,7 @@ namespace service.Controllers
                 _ = _availabilityRepository.SetImportLock(DateTime.Now, skuId);
 
                 bool processed = _vtexAPIService.ProcessNotification(notification).Result;
-                _context.Vtex.Logger.Info("BroadcasterNotification", null, $"Processed Notification? {processed} : {bodyAsText}");
+                _context.Vtex.Logger.Info("BroadcasterNotification", null, $"Processed Notification? {processed} in {elapsed.ElapsedMilliseconds} ms : {bodyAsText}");
 
                 // _ = _availabilityRepository.ClearImportLock(skuId);
             }

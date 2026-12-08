@@ -325,5 +325,92 @@ namespace AvailabilityNotify.Tests
 
             Assert.Same(expected, result);
         }
+
+        private static NotifyRequest ShippingRequest() => new NotifyRequest { Email = "a@test.com", SkuId = "10" };
+
+        private static HttpResponseMessage ShippingResponder(HttpRequestMessage req, string shopperJson, string addressJson, string simulationJson)
+        {
+            var url = req.RequestUri?.ToString() ?? string.Empty;
+            if (url.Contains("dataentities/CL/search", StringComparison.Ordinal))
+            {
+                return VtexApiTestHttpMessageHandler.Ok(shopperJson);
+            }
+
+            if (url.Contains("dataentities/AD/search", StringComparison.Ordinal))
+            {
+                return VtexApiTestHttpMessageHandler.Ok(addressJson);
+            }
+
+            if (url.Contains("orderForms/simulation", StringComparison.Ordinal))
+            {
+                return simulationJson == null
+                    ? VtexApiTestHttpMessageHandler.Status(HttpStatusCode.InternalServerError)
+                    : VtexApiTestHttpMessageHandler.Ok(simulationJson);
+            }
+
+            return VtexApiTestHttpMessageHandler.Status(HttpStatusCode.NotFound);
+        }
+
+        private const string ShopperForAccount = "[{\"id\":\"u1\",\"accountName\":\"" + TestAccount + "\"}]";
+        private const string OneAddress = "[{\"postalCode\":\"01001000\",\"country\":\"BRA\"}]";
+
+        private static Task<ShippingRefusalReason> CheckShipping(string shopperJson, string addressJson, string simulationJson)
+        {
+            var service = CreateService(
+                CreateHttpContext(),
+                req => ShippingResponder(req, shopperJson, addressJson, simulationJson),
+                vtex => vtex.SetupGet(v => v.Account).Returns(TestAccount));
+
+            return service.CheckShipping(ShippingRequest(), new RequestContext { Account = TestAccount });
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenShopperNotFound_ReportsShopperNotFound()
+        {
+            Assert.Equal(ShippingRefusalReason.ShopperNotFound, await CheckShipping("[]", "[]", null));
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenShopperHasNoRecordForAccount_ReportsNoShopperRecordForAccount()
+        {
+            const string otherAccount = "[{\"id\":\"u1\",\"accountName\":\"other\"}]";
+            Assert.Equal(ShippingRefusalReason.NoShopperRecordForAccount, await CheckShipping(otherAccount, "[]", null));
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenNoAddress_ReportsNoAddress()
+        {
+            Assert.Equal(ShippingRefusalReason.NoAddress, await CheckShipping(ShopperForAccount, "[]", null));
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenAddressHasNoPostalCode_ReportsAddressWithoutPostalCode()
+        {
+            Assert.Equal(
+                ShippingRefusalReason.AddressWithoutPostalCode,
+                await CheckShipping(ShopperForAccount, "[{\"country\":\"BRA\"}]", "{\"items\":[]}"));
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenSimulationErrors_ReportsSimulationFailed()
+        {
+            Assert.Equal(ShippingRefusalReason.SimulationFailed, await CheckShipping(ShopperForAccount, OneAddress, null));
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenItemUnavailable_ReportsSimulationUnavailable()
+        {
+            Assert.Equal(
+                ShippingRefusalReason.SimulationUnavailable,
+                await CheckShipping(ShopperForAccount, OneAddress, "{\"items\":[{\"availability\":\"cannotBeDelivered\"}]}"));
+        }
+
+        [Fact]
+        public async Task CheckShipping_WhenItemAvailable_ReturnsNone()
+        {
+            Assert.Equal(
+                ShippingRefusalReason.None,
+                await CheckShipping(ShopperForAccount, OneAddress, "{\"items\":[{\"availability\":\"available\"}]}"));
+        }
     }
 }
